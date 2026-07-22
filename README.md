@@ -25,7 +25,7 @@ Orbit replaces YouTube's comment section with the corresponding Reddit discussio
 
 ### Option 1: Quick Install (Pre-built Release)
 
-1. Download the latest extension archive (`orbit-v1.0.0.zip`) from the [GitHub Releases](https://github.com/SriviharReddy/orbit/releases).
+1. Download the latest extension archive (`orbit-v1.1.0.zip`) from the [GitHub Releases](https://github.com/SriviharReddy/orbit/releases).
 2. Extract the downloaded zip file into a folder of your choice.
 3. Open your Google Chrome or Chromium-based browser (Brave, Edge, Vivaldi, etc.) and navigate to `chrome://extensions` (or `edge://extensions` for Edge).
 4. Enable **Developer mode** using the toggle switch in the top-right corner.
@@ -171,8 +171,15 @@ Page (YouTube)          Background Worker          Reddit API
 
 ---
 
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md) for details on versions and release notes.
+
+---
+
 ## License
 
 MIT — see [LICENSE](LICENSE)
 
 Based on [Comet](https://github.com/z0ccc/comet) by z0ccc.
+
