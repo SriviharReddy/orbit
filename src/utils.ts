@@ -32,10 +32,10 @@ export const formatScore = (score: number): string => {
 export const fetchComments = (permalink: string): Promise<any[]> =>
   new Promise((resolve, reject) => {
     chrome.runtime.sendMessage({ commentsUrl: permalink }, (response) => {
-      if (chrome.runtime.lastError) return reject(chrome.runtime.lastError);
+      if (chrome.runtime.lastError) return reject(chrome.runtime.lastError.message);
       if (response && response.error) return reject(response.error);
       if (Array.isArray(response)) return resolve(response);
-      reject(new Error('Bad response'));
+      reject(new Error('Unable to load comments. Reddit API may be rate-limited.'));
     });
   });
 

@@ -58,7 +58,7 @@ const App: React.FC<Props> = ({ url, isContent, isSidePanel }) => {
 
     chrome.runtime.sendMessage({ url }, (response) => {
       if (response?.error) {
-        setPostsMessage(`Error: ${response.error}`);
+        setPostsMessage(`Unable to fetch Reddit posts: ${response.error}`);
         return;
       }
       if (!response?.posts) return;
