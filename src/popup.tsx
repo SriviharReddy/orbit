@@ -24,4 +24,8 @@ const Popup: React.FC = () => {
   );
 };
 
-ReactDOM.render(<Popup />, document.getElementById('root'));
+const mountTarget = document.getElementById('app-container') || document.getElementById('root');
+if (mountTarget) {
+  ReactDOM.render(<Popup />, mountTarget);
+}
+

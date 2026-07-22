@@ -135,4 +135,8 @@ const Root: React.FC = () => (
   </ThemeProvider>
 );
 
-ReactDOM.render(<Root />, document.getElementById('root'));
+const mountTarget = document.getElementById('app-container') || document.getElementById('root');
+if (mountTarget) {
+  ReactDOM.render(<Root />, mountTarget);
+}
+

@@ -41,4 +41,8 @@ const SidePanel: React.FC = () => {
   );
 };
 
-ReactDOM.render(<SidePanel />, document.getElementById('root'));
+const mountTarget = document.getElementById('app-container') || document.getElementById('root');
+if (mountTarget) {
+  ReactDOM.render(<SidePanel />, mountTarget);
+}
+
