@@ -16,7 +16,7 @@
   "options_ui": { "page": "options.html", "open_in_tab": false },
   "manifest_version": 3,
   "background": { "service_worker": "background.bundle.js" },
-  "permissions": ["tabs", "storage", "webNavigation", "sidePanel"],
+  "permissions": ["tabs", "storage", "webNavigation", "sidePanel", "declarativeNetRequest"],
   "host_permissions": ["*://*.reddit.com/*"],
   "action": {
     "default_popup": "popup.html",

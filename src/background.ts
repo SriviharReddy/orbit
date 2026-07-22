@@ -11,6 +11,7 @@ const YOUTUBE_WATCH = 'www.youtube.com/watch?v=';
 const safeFetchJson = async (url: string, options?: RequestInit): Promise<any> => {
   try {
     const res = await fetch(url, {
+      credentials: 'include',
       ...options,
       headers: {
         'Accept': 'application/json, text/plain, */*',
@@ -234,3 +235,31 @@ chrome.storage.local.get(['sidePanelDefault'], (result) => {
     chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(console.error);
   }
 });
+
+// Configure declarativeNetRequest header rules for Reddit API compatibility
+if (chrome.declarativeNetRequest) {
+  chrome.declarativeNetRequest.updateDynamicRules({
+    removeRuleIds: [1],
+    addRules: [
+      {
+        id: 1,
+        priority: 1,
+        action: {
+          type: chrome.declarativeNetRequest.RuleActionType.MODIFY_HEADERS,
+          requestHeaders: [
+            {
+              header: 'User-Agent',
+              operation: chrome.declarativeNetRequest.HeaderOperation.SET,
+              value: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36 Orbit/1.0',
+            },
+          ],
+        },
+        condition: {
+          urlFilter: '||reddit.com',
+          resourceTypes: [chrome.declarativeNetRequest.ResourceType.XMLHTTPREQUEST],
+        },
+      },
+    ],
+  }).catch(() => {});
+}
+
