@@ -8,17 +8,57 @@ const getStorage = (key: string): Promise<any> =>
 
 const YOUTUBE_WATCH = 'www.youtube.com/watch?v=';
 
-const searchPosts = async (query: string) =>
-  fetch(
-    `https://www.reddit.com/search.json?q=url%3A'${query}'&include_over_18=on&sort=top&type=link`
-  )
-    .then((r) => r.json())
-    .catch((e) => e);
+const safeFetchJson = async (url: string, options?: RequestInit): Promise<any> => {
+  try {
+    const res = await fetch(url, {
+      ...options,
+      headers: {
+        'Accept': 'application/json, text/plain, */*',
+        ...(options?.headers || {}),
+      },
+    });
 
-const getSubmitPage = async (url: string) =>
-  fetch(`https://www.reddit.com/submit.json?url=${normalizeUrl(url)}`)
-    .then((r) => r.json())
-    .catch((e) => e);
+    const text = await res.text();
+    const isHtml = text.trim().startsWith('<');
+
+    if (!res.ok || isHtml) {
+      const statusInfo = res.status ? ` (Status ${res.status})` : '';
+      return {
+        error: isHtml
+          ? `Reddit API returned an HTML error page${statusInfo}. Rate limited or blocked.`
+          : `Reddit API HTTP error${statusInfo}: ${text.slice(0, 100)}`,
+      };
+    }
+
+    try {
+      return JSON.parse(text);
+    } catch {
+      return { error: 'Failed to parse Reddit API response as JSON.' };
+    }
+  } catch (err) {
+    return { error: `Network error: ${String(err)}` };
+  }
+};
+
+const searchPosts = async (query: string) => {
+  const primaryUrl = `https://www.reddit.com/search.json?q=url%3A'${query}'&include_over_18=on&sort=top&type=link&raw_json=1`;
+  let res = await safeFetchJson(primaryUrl);
+  if (res?.error) {
+    const fallbackUrl = `https://old.reddit.com/search.json?q=url%3A'${query}'&include_over_18=on&sort=top&type=link&raw_json=1`;
+    res = await safeFetchJson(fallbackUrl);
+  }
+  return res;
+};
+
+const getSubmitPage = async (url: string) => {
+  const primaryUrl = `https://www.reddit.com/submit.json?url=${normalizeUrl(url)}&raw_json=1`;
+  let res = await safeFetchJson(primaryUrl);
+  if (res?.error) {
+    const fallbackUrl = `https://old.reddit.com/submit.json?url=${normalizeUrl(url)}&raw_json=1`;
+    res = await safeFetchJson(fallbackUrl);
+  }
+  return res;
+};
 
 const normalizeUrl = (url: string) =>
   (url.endsWith('/') ? url.slice(0, -1) : url)
@@ -71,11 +111,13 @@ const fetchPosts = async (url: string) => {
   return processPosts(results, normalized, isYouTube, hidePosts);
 };
 
-const getModhash = () =>
-  fetch('https://api.reddit.com/api/me.json', { cache: 'no-cache' })
-    .then((r) => r.json())
-    .then((r) => r.data.modhash)
-    .catch((e) => e);
+const getModhash = async () => {
+  const res = await safeFetchJson('https://api.reddit.com/api/me.json', { cache: 'no-cache' });
+  if (res?.error || !res?.data?.modhash) {
+    return null;
+  }
+  return res.data.modhash;
+};
 
 const buildUrl = (base: string, params: Record<string, any>) => {
   const url = new URL(base);
@@ -114,16 +156,21 @@ chrome.tabs.onActivated.addListener(() => {
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   // Fetch comments (from content script on YouTube — avoids CORS)
   if (message.commentsUrl) {
-    fetch(`https://api.reddit.com${message.commentsUrl}`)
-      .then((r) => r.json())
-      .then((r) => {
-        const children =
-          r && r[1] && r[1].data && Array.isArray(r[1].data.children)
-            ? r[1].data.children
-            : [];
-        sendResponse(children);
-      })
-      .catch((err) => sendResponse({ error: String(err) }));
+    (async () => {
+      let res = await safeFetchJson(`https://api.reddit.com${message.commentsUrl}`);
+      if (res?.error) {
+        res = await safeFetchJson(`https://old.reddit.com${message.commentsUrl}`);
+      }
+      if (res?.error) {
+        sendResponse({ error: res.error });
+        return;
+      }
+      const children =
+        res && res[1] && res[1].data && Array.isArray(res[1].data.children)
+          ? res[1].data.children
+          : [];
+      sendResponse(children);
+    })();
     return true;
   }
 
@@ -160,8 +207,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         thing_id: message.replyId,
         uh: modhash,
       });
-      const res = await fetch(url.toString(), { method: 'POST' });
-      sendResponse(await res.json());
+      const res = await safeFetchJson(url.toString(), { method: 'POST' });
+      sendResponse(res);
     })();
     return true;
   }
@@ -174,8 +221,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         `https://www.reddit.com/api/${message.action}.json`,
         { id: message.saveId, uh: modhash }
       );
-      const res = await fetch(url.toString(), { method: 'POST' });
-      sendResponse(res.ok ? { success: true } : { error: await res.text() });
+      const res = await safeFetchJson(url.toString(), { method: 'POST' });
+      sendResponse(res.ok || !res.error ? { success: true } : { error: res.error });
     })();
     return true;
   }
