@@ -158,9 +158,22 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   // Fetch comments (from content script on YouTube — avoids CORS)
   if (message.commentsUrl) {
     (async () => {
-      let res = await safeFetchJson(`https://api.reddit.com${message.commentsUrl}`);
+      let path = message.commentsUrl;
+      if (!path.includes('.json')) {
+        const parts = path.split('?');
+        const basePath = parts[0].endsWith('/') ? parts[0].slice(0, -1) : parts[0];
+        const queryParams = parts[1] ? `?${parts[1]}&raw_json=1` : '?raw_json=1';
+        path = `${basePath}.json${queryParams}`;
+      } else if (!path.includes('raw_json=')) {
+        path += path.includes('?') ? '&raw_json=1' : '?raw_json=1';
+      }
+
+      let res = await safeFetchJson(`https://www.reddit.com${path}`);
       if (res?.error) {
-        res = await safeFetchJson(`https://old.reddit.com${message.commentsUrl}`);
+        res = await safeFetchJson(`https://old.reddit.com${path}`);
+      }
+      if (res?.error) {
+        res = await safeFetchJson(`https://api.reddit.com${path}`);
       }
       if (res?.error) {
         sendResponse({ error: res.error });
