@@ -2,6 +2,15 @@
 
 All notable changes to the Orbit extension will be documented in this file.
 
+## [1.2.0] - 2026-12-07
+
+### Fixed
+- **Reddit Unauthenticated `.json` Blocking**: Added live Reddit HTML search parsing (`www.reddit.com/search/`) and Reddit shreddit HTML comment fallback (`/svc/shreddit/comments/...`) alongside Arctic Shift archive fallbacks (`/api/posts/search`, `/api/comments/tree`, `/api/comments/ids`) when Reddit returns 403 or login redirects on `.json` endpoints.
+- **False "No posts found" on API Failures**: Background post lookup now propagates errors when all upstream sources fail instead of silently returning `posts: []`.
+- **YouTube Video ID Parsing**: Fixed `parseTargetUrl` to extract video IDs cleanly across multi-parameter URLs (`&list=...&index=...`), `v=` in non-first query positions, `youtu.be/`, `m.youtube.com`, `/shorts/`, `/live/`, and `/embed/`.
+- **Rate Limiting & Caching**: Added a paced Arctic Shift request queue with retry/backoff, 2-minute post result caching with in-flight deduplication, 60-second `modhash` caching, and skipped archive lookups during background icon badge checks.
+- **Stale User-Agent Rule Removal**: Removed the legacy `declarativeNetRequest` `Orbit/1.0` `User-Agent` override rule that could trigger Reddit network security blocks.
+
 ## [1.1.0] - 2026-07-22
 
 ### Fixed
