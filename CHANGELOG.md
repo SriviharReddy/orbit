@@ -2,6 +2,14 @@
 
 All notable changes to the Orbit extension will be documented in this file.
 
+## [1.2.1] - 2026-12-31
+
+### Fixed
+- **False-Positive `js_challenge` Detection**: Normal logged-in Reddit HTML pages now include `shreddit_js_challenge_referrer_telemetry` in inline scripts, causing valid search results and shreddit comment partials to be rejected and fall through to Arctic Shift (`HTTP 500: Technical difficulties`). Challenge detection now only triggers on small pages missing expected content markers (`is-search-results-page`, `<shreddit-comment`).
+- **YouTube `/submit.json` Support**: Enabled `/submit.json` as the primary structured lookup for YouTube URLs as well as regular webpages (since `/search.json` returns HTTP `403` even when signed in).
+- **Error Aggregation**: Background worker now reports all unique provider failure reasons instead of overwriting earlier Reddit errors with the last fallback error.
+- **Timeouts, Retries & Circuit Breaker**: Added `AbortController` timeouts (`12s` default, `10s` archive), transient `5xx` retries and a `60s` circuit breaker for Arctic Shift outages, a bounded TTL post cache (`200` entries), and the `updateSidePanel` runtime message handler.
+
 ## [1.2.0] - 2026-12-07
 
 ### Fixed
