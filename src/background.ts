@@ -39,11 +39,16 @@ interface SourceResult<T> {
 
 const ARCTIC_SHIFT_BASE = 'https://arctic-shift.photon-reddit.com/api';
 const POST_CACHE_TTL_MS = 2 * 60 * 1000;
+const POST_CACHE_MAX_SIZE = 200;
 const MODHASH_CACHE_TTL_MS = 60 * 1000;
 const ARCTIC_SHIFT_MIN_GAP_MS = 1200;
+const ARCHIVE_COOLDOWN_MS = 60 * 1000;
+const FETCH_TIMEOUT_MS = 12_000;
+const ARCHIVE_TIMEOUT_MS = 10_000;
 
 const postCache = new Map<string, { posts: NormalizedPost[]; ts: number }>();
 const inFlightPosts = new Map<string, Promise<FindPostsResult>>();
+
 let modhashCache: { value: string | null; ts: number; fetched: boolean } = {
   value: null,
   ts: 0,
@@ -51,21 +56,28 @@ let modhashCache: { value: string | null; ts: number; fetched: boolean } = {
 };
 let arcticShiftQueue: Promise<unknown> = Promise.resolve();
 let lastArcticShiftAt = 0;
+let archiveCooldownUntil = 0;
+let archiveCooldownReason = '';
+
+// ---------------------------------------------------------------------------
+// Storage & formatting utilities
+// ---------------------------------------------------------------------------
 
 const getStorage = (key: string): Promise<any> =>
   new Promise((resolve) => {
-    chrome.storage.local.get([key], (result) => resolve(result[key]));
+    chrome.storage.local.get([key], (result) => resolve(result?.[key]));
   });
+
+const sleep = (ms: number): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, ms));
 
 const decodeHtmlEntities = (str: string): string => {
   if (!str || typeof str !== 'string') return '';
   return str
     .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(Number(dec)))
     .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
-    .replace(/&quot;/g, '"')
-    .replace(/&#34;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&#39;/g, "'")
+    .replace(/&quot;|&#34;/g, '"')
+    .replace(/&apos;|&#39;/g, "'")
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&nbsp;/g, ' ')
@@ -99,70 +111,71 @@ const markdownToHtml = (md: string): string => {
       return `\u0000INLINECODE_${idx}\u0000`;
     });
 
-    s = escapeHtml(s);
+    s = escapeHtml(s)
+      .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+|\/[^\s)]+)\)/g, (_, label: string, href: string) => {
+        const safeHref = href.replace(/"/g, '&quot;');
+        return `<a href="${safeHref}" target="_blank" rel="noreferrer">${label}</a>`;
+      })
+      .replace(/\*\*\*([\s\S]+?)\*\*\*/g, '<strong><em>$1</em></strong>')
+      .replace(/\*\*([^\n*][\s\S]*?)\*\*/g, '<strong>$1</strong>')
+      .replace(/__([^\n_][\s\S]*?)__/g, '<strong>$1</strong>')
+      .replace(/\*([^\n*]+?)\*/g, '<em>$1</em>')
+      .replace(/~~([^\n~]+?)~~/g, '<del>$1</del>')
+      .replace(/(^|[\s(>])(https?:\/\/[^\s<)]+)/g, (_m, prefix: string, url: string) => {
+        const cleanUrl = url.replace(/[.,!?;:]+$/, '');
+        const trailing = url.slice(cleanUrl.length);
+        return `${prefix}<a href="${cleanUrl}" target="_blank" rel="noreferrer">${cleanUrl}</a>${trailing}`;
+      })
+      .replace(/\u0000INLINECODE_(\d+)\u0000/g, (_, idx: string) => inlineCodes[Number(idx)] || '');
 
-    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+|\/[^\s)]+)\)/g, (_, label: string, href: string) => {
-      const safeHref = href.replace(/"/g, '&quot;');
-      return `<a href="${safeHref}" target="_blank" rel="noreferrer">${label}</a>`;
-    });
-
-    s = s.replace(/\*\*\*([\s\S]+?)\*\*\*/g, '<strong><em>$1</em></strong>');
-    s = s.replace(/\*\*([^\n*][\s\S]*?)\*\*/g, '<strong>$1</strong>');
-    s = s.replace(/__([^\n_][\s\S]*?)__/g, '<strong>$1</strong>');
-    s = s.replace(/\*([^\n*]+?)\*/g, '<em>$1</em>');
-    s = s.replace(/~~([^\n~]+?)~~/g, '<del>$1</del>');
-
-    s = s.replace(/(^|[\s(>])(https?:\/\/[^\s<)]+)/g, (_m, prefix: string, url: string) => {
-      const cleanUrl = url.replace(/[.,!?;:]+$/, '');
-      const trailing = url.slice(cleanUrl.length);
-      return `${prefix}<a href="${cleanUrl}" target="_blank" rel="noreferrer">${cleanUrl}</a>${trailing}`;
-    });
-
-    s = s.replace(/\u0000INLINECODE_(\d+)\u0000/g, (_, idx: string) => inlineCodes[Number(idx)] || '');
     return s;
   };
 
-  const blocks = withPlaceholders.split(/\n{2,}/);
-  const htmlBlocks = blocks.map((rawBlock) => {
-    const block = rawBlock.trim();
-    if (!block) return '';
-    if (/^\u0000CODEBLOCK_\d+\u0000$/.test(block)) {
-      const idx = Number(block.slice(11, -1));
-      return codeBlocks[idx] || '';
-    }
+  const htmlBlocks = withPlaceholders
+    .split(/\n{2,}/)
+    .map((rawBlock) => {
+      const block = rawBlock.trim();
+      if (!block) return '';
+      if (/^\u0000CODEBLOCK_\d+\u0000$/.test(block)) {
+        return codeBlocks[Number(block.slice(11, -1))] || '';
+      }
 
-    const lines = block.split('\n');
-    if (lines.every((line) => /^&gt;\s?|^>\s?/.test(line.trim()))) {
-      const inner = lines.map((line) => formatInline(line.replace(/^\s*>\s?/, ''))).join('<br/>');
-      return `<blockquote><p>${inner}</p></blockquote>`;
-    }
+      const lines = block.split('\n');
+      if (lines.every((line) => /^&gt;\s?|^>\s?/.test(line.trim()))) {
+        const inner = lines.map((line) => formatInline(line.replace(/^\s*>\s?/, ''))).join('<br/>');
+        return `<blockquote><p>${inner}</p></blockquote>`;
+      }
 
-    if (lines.every((line) => /^\s*[-*+]\s+/.test(line))) {
-      const items = lines
-        .map((line) => `<li>${formatInline(line.replace(/^\s*[-*+]\s+/, ''))}</li>`)
-        .join('');
-      return `<ul>${items}</ul>`;
-    }
+      if (lines.every((line) => /^\s*[-*+]\s+/.test(line))) {
+        const items = lines
+          .map((line) => `<li>${formatInline(line.replace(/^\s*[-*+]\s+/, ''))}</li>`)
+          .join('');
+        return `<ul>${items}</ul>`;
+      }
 
-    if (lines.every((line) => /^\s*\d+\.\s+/.test(line))) {
-      const items = lines
-        .map((line) => `<li>${formatInline(line.replace(/^\s*\d+\.\s+/, ''))}</li>`)
-        .join('');
-      return `<ol>${items}</ol>`;
-    }
+      if (lines.every((line) => /^\s*\d+\.\s+/.test(line))) {
+        const items = lines
+          .map((line) => `<li>${formatInline(line.replace(/^\s*\d+\.\s+/, ''))}</li>`)
+          .join('');
+        return `<ol>${items}</ol>`;
+      }
 
-    const headingMatch = block.match(/^(#{1,3})\s+([\s\S]+)$/);
-    if (headingMatch && lines.length === 1) {
-      const level = headingMatch[1].length;
-      return `<h${level}>${formatInline(headingMatch[2])}</h${level}>`;
-    }
+      const headingMatch = block.match(/^(#{1,3})\s+([\s\S]+)$/);
+      if (headingMatch && lines.length === 1) {
+        const level = headingMatch[1].length;
+        return `<h${level}>${formatInline(headingMatch[2])}</h${level}>`;
+      }
 
-    const inline = lines.map(formatInline).join('<br/>');
-    return `<p>${inline}</p>`;
-  });
+      return `<p>${lines.map(formatInline).join('<br/>')}</p>`;
+    })
+    .filter(Boolean);
 
-  return `<div class="md">${htmlBlocks.filter(Boolean).join('')}</div>`;
+  return `<div class="md">${htmlBlocks.join('')}</div>`;
 };
+
+// ---------------------------------------------------------------------------
+// URL parsing & matching
+// ---------------------------------------------------------------------------
 
 const normalizeUrl = (raw: string): string => {
   if (!raw || typeof raw !== 'string') return '';
@@ -171,10 +184,11 @@ const normalizeUrl = (raw: string): string => {
   return trimmed.replace(/(^\w+:|^)\/\//, '');
 };
 
+const YOUTUBE_ID_RE = /^[a-zA-Z0-9_-]{6,20}$/;
+
 const parseTargetUrl = (rawUrl: string): TargetUrlInfo => {
-  if (!rawUrl || typeof rawUrl !== 'string') {
-    return { valid: false };
-  }
+  if (!rawUrl || typeof rawUrl !== 'string') return { valid: false };
+
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -190,9 +204,7 @@ const parseTargetUrl = (rawUrl: string): TargetUrlInfo => {
 
   if (host === 'youtu.be' || host === 'www.youtu.be') {
     const seg = parsed.pathname.split('/').filter(Boolean)[0];
-    if (seg && /^[a-zA-Z0-9_-]{6,20}$/.test(seg)) {
-      videoId = seg;
-    }
+    if (seg && YOUTUBE_ID_RE.test(seg)) videoId = seg;
   } else if (
     host === 'youtube.com' ||
     host.endsWith('.youtube.com') ||
@@ -201,78 +213,113 @@ const parseTargetUrl = (rawUrl: string): TargetUrlInfo => {
   ) {
     if (parsed.pathname === '/watch' || parsed.pathname === '/watch/') {
       const vParam = parsed.searchParams.get('v');
-      if (vParam && /^[a-zA-Z0-9_-]{6,20}$/.test(vParam)) {
-        videoId = vParam;
-      }
+      if (vParam && YOUTUBE_ID_RE.test(vParam)) videoId = vParam;
     } else {
       const parts = parsed.pathname.split('/').filter(Boolean);
-      if (parts.length >= 2 && ['shorts', 'live', 'embed', 'v'].includes(parts[0])) {
-        if (/^[a-zA-Z0-9_-]{6,20}$/.test(parts[1])) {
-          videoId = parts[1];
-        }
+      if (
+        parts.length >= 2 &&
+        ['shorts', 'live', 'embed', 'v'].includes(parts[0]) &&
+        YOUTUBE_ID_RE.test(parts[1])
+      ) {
+        videoId = parts[1];
       }
     }
   }
 
   const noHash = rawUrl.split('#')[0];
   const fullUrlWithoutHash = noHash.endsWith('/') ? noHash.slice(0, -1) : noHash;
-  const cleanUrl = normalizeUrl(rawUrl);
 
   return {
     valid: true,
     isYouTube: Boolean(videoId),
     videoId,
-    cleanUrl,
+    cleanUrl: normalizeUrl(rawUrl),
     fullUrlWithoutHash,
     hasQuery: Boolean(parsed.search && parsed.search !== '?'),
   };
 };
 
-const scheduleArcticShift = <T>(task: () => Promise<T>): Promise<T> => {
-  const run = arcticShiftQueue.then(async () => {
-    const waitMs = Math.max(0, lastArcticShiftAt + ARCTIC_SHIFT_MIN_GAP_MS - Date.now());
-    if (waitMs > 0) {
-      await new Promise((r) => setTimeout(r, waitMs));
-    }
-    lastArcticShiftAt = Date.now();
-    return task();
-  });
-  arcticShiftQueue = run.catch(() => {});
-  return run;
+const urlMatchesTarget = (postUrl: string, targetInfo: TargetUrlInfo): boolean => {
+  if (targetInfo.isYouTube) {
+    if (!postUrl) return true;
+    const parsed = parseTargetUrl(postUrl);
+    return !parsed.valid || !parsed.isYouTube || parsed.videoId === targetInfo.videoId;
+  }
+  if (!postUrl || !targetInfo.cleanUrl) return false;
+  const normPost = normalizeUrl(postUrl);
+  return (
+    normPost === targetInfo.cleanUrl ||
+    (!targetInfo.hasQuery && normPost.split('?')[0] === targetInfo.cleanUrl)
+  );
 };
 
-const fetchArcticShiftJson = async (url: string, retries = 2): Promise<SourceResult<any>> =>
-  scheduleArcticShift(async () => {
-    for (let attempt = 0; attempt <= retries; attempt++) {
-      try {
-        const res = await fetch(url);
-        const json = await res.json();
-        if (res.ok && json && Array.isArray(json.data)) {
-          return { ok: true, data: json.data };
-        }
-        const errMsg = (json && json.error) || `Archive API error (Status ${res.status})`;
-        if ((res.status === 422 || res.status === 429) && attempt < retries) {
-          const backoffMs = 2000 * (attempt + 1);
-          await new Promise((r) => setTimeout(r, backoffMs));
-          lastArcticShiftAt = Date.now();
-          continue;
-        }
-        return { ok: false, status: res.status, error: errMsg };
-      } catch (err) {
-        if (attempt < retries) {
-          await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
-          lastArcticShiftAt = Date.now();
-          continue;
-        }
-        return { ok: false, status: 0, error: `Archive API error: ${String(err)}` };
-      }
-    }
-    return { ok: false, status: 0, error: 'Archive API request failed.' };
-  });
+// ---------------------------------------------------------------------------
+// Bounded TTL cache
+// ---------------------------------------------------------------------------
+
+const cacheGet = (key: string): NormalizedPost[] | null => {
+  const entry = postCache.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.ts >= POST_CACHE_TTL_MS) {
+    postCache.delete(key);
+    return null;
+  }
+  return entry.posts;
+};
+
+const cacheSet = (key: string, posts: NormalizedPost[]): void => {
+  postCache.delete(key);
+  postCache.set(key, { posts, ts: Date.now() });
+  if (postCache.size > POST_CACHE_MAX_SIZE) {
+    const oldestKey = postCache.keys().next().value;
+    if (oldestKey !== undefined) postCache.delete(oldestKey);
+  }
+};
+
+// ---------------------------------------------------------------------------
+// HTTP helpers, challenge detection & error aggregation
+// ---------------------------------------------------------------------------
+
+const fetchWithTimeout = async (
+  url: string,
+  options: RequestInit = {},
+  timeoutMs = FETCH_TIMEOUT_MS
+): Promise<Response> => {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+const formatErrors = (errors: string[]): string => {
+  const unique: string[] = [];
+  for (const msg of errors) {
+    if (msg && !unique.includes(msg)) unique.push(msg);
+  }
+  return unique.join(' | ') || 'No data sources responded.';
+};
+
+const isBlockedPage = (html: string): boolean =>
+  Boolean(html && html.includes('blocked by network security'));
+
+const isJsChallengePage = (html: string): boolean => {
+  if (!html) return false;
+  // Normal Reddit HTML pages include "shreddit_js_challenge_referrer_telemetry" in inline scripts.
+  // An actual challenge interstitial is small and lacks real page markers.
+  return (
+    html.length < 50_000 &&
+    html.includes('js_challenge') &&
+    !html.includes('is-search-results-page') &&
+    !html.includes('<shreddit-comment ')
+  );
+};
 
 const safeFetchJson = async (url: string, options?: RequestInit): Promise<any> => {
   try {
-    const res = await fetch(url, {
+    const res = await fetchWithTimeout(url, {
       credentials: 'include',
       ...options,
       headers: {
@@ -281,46 +328,142 @@ const safeFetchJson = async (url: string, options?: RequestInit): Promise<any> =
       },
     });
     if (res.url && res.url.includes('/login')) {
-      return { error: `Reddit redirected to login (Status ${res.status || 200}).` };
+      return {
+        error: `Reddit redirected to login (HTTP ${res.status || 200}). Sign in to reddit.com in this browser.`,
+      };
     }
     const text = await res.text();
-    const isHtml = text.trim().startsWith('<');
+    const isHtml = text.trimStart().startsWith('<');
     if (!res.ok || isHtml) {
-      const statusInfo = res.status ? ` (Status ${res.status})` : '';
+      const statusLabel = res.status ? `HTTP ${res.status}` : 'error';
       return {
         error: isHtml
-          ? `Reddit API returned an HTML error page${statusInfo}. Rate limited or blocked.`
-          : `Reddit API HTTP error${statusInfo}: ${text.slice(0, 100)}`,
+          ? `Reddit JSON API blocked or rate-limited (${statusLabel}).`
+          : `Reddit JSON API error (${statusLabel}): ${text.slice(0, 120)}`,
       };
     }
     try {
       return JSON.parse(text);
     } catch {
-      return { error: 'Failed to parse Reddit API response as JSON.' };
+      return { error: 'Failed to parse Reddit JSON response.' };
     }
-  } catch (err) {
-    return { error: `Network error: ${String(err)}` };
+  } catch (err: any) {
+    const reason = err?.name === 'AbortError' ? 'request timed out' : String(err);
+    return { error: `Reddit network error: ${reason}` };
   }
 };
 
+const scheduleArcticShift = <T>(task: () => Promise<T>): Promise<T> => {
+  const run = arcticShiftQueue.then(async () => {
+    const waitMs = Math.max(0, lastArcticShiftAt + ARCTIC_SHIFT_MIN_GAP_MS - Date.now());
+    if (waitMs > 0) await sleep(waitMs);
+    lastArcticShiftAt = Date.now();
+    return task();
+  });
+  arcticShiftQueue = run.catch(() => {});
+  return run;
+};
+
+const fetchArcticShiftJson = async (url: string, retries = 1): Promise<SourceResult<any>> => {
+  if (Date.now() < archiveCooldownUntil) {
+    const secs = Math.ceil((archiveCooldownUntil - Date.now()) / 1000);
+    return {
+      ok: false,
+      status: 503,
+      error: `Archive API temporarily paused after error (${archiveCooldownReason}). Retrying in ~${secs}s.`,
+    };
+  }
+
+  return scheduleArcticShift(async () => {
+    if (Date.now() < archiveCooldownUntil) {
+      const secs = Math.ceil((archiveCooldownUntil - Date.now()) / 1000);
+      return {
+        ok: false,
+        status: 503,
+        error: `Archive API temporarily paused after error (${archiveCooldownReason}). Retrying in ~${secs}s.`,
+      };
+    }
+
+    let lastStatus = 0;
+    let lastError = 'Archive API request failed.';
+
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      try {
+        const res = await fetchWithTimeout(url, {}, ARCHIVE_TIMEOUT_MS);
+        lastStatus = res.status;
+
+        let json: any = null;
+        try {
+          json = await res.json();
+        } catch {
+          json = null;
+        }
+
+        if (res.ok && json && Array.isArray(json.data)) {
+          archiveCooldownUntil = 0;
+          archiveCooldownReason = '';
+          return { ok: true, data: json.data };
+        }
+
+        const apiMessage =
+          (json && typeof json.error === 'string' && json.error.trim()) || `HTTP ${res.status}`;
+        lastError = `Archive API error (HTTP ${res.status}: ${apiMessage})`;
+
+        const isRetryable =
+          res.status === 422 ||
+          res.status === 429 ||
+          (res.status >= 500 && res.status <= 504);
+
+        if (isRetryable && attempt < retries) {
+          await sleep(1500 * (attempt + 1));
+          lastArcticShiftAt = Date.now();
+          continue;
+        }
+
+        if (res.status >= 500 && res.status <= 504) {
+          archiveCooldownUntil = Date.now() + ARCHIVE_COOLDOWN_MS;
+          archiveCooldownReason = `HTTP ${res.status}: ${apiMessage}`;
+        }
+
+        return { ok: false, status: res.status, error: lastError };
+      } catch (err: any) {
+        lastStatus = 0;
+        const reason = err?.name === 'AbortError' ? 'request timed out' : String(err);
+        lastError = `Archive API error: ${reason}`;
+        if (attempt < retries) {
+          await sleep(1500 * (attempt + 1));
+          lastArcticShiftAt = Date.now();
+          continue;
+        }
+        return { ok: false, status: lastStatus, error: lastError };
+      }
+    }
+
+    return { ok: false, status: lastStatus, error: lastError };
+  });
+};
+
+// ---------------------------------------------------------------------------
+// Post search providers
+// ---------------------------------------------------------------------------
+
 const fetchRedditSearchJson = async (
-  queryTerm: string,
-  isYouTube: boolean,
-  cleanUrl: string
+  targetInfo: TargetUrlInfo,
+  queryTerm: string
 ): Promise<SourceResult<NormalizedPost>> => {
-  const searchUrl = `https://www.reddit.com/search.json?q=url%3A'${encodeURIComponent(queryTerm)}'&include_over_18=on&sort=top&type=link&raw_json=1`;
   const results: any[] = [];
   const errors: string[] = [];
 
-  const searchData = await safeFetchJson(searchUrl);
-  if (searchData && !searchData.error && searchData.kind === 'Listing') {
-    results.push(searchData);
-  } else if (searchData?.error) {
-    errors.push(searchData.error);
+  // /submit.json works for both regular URLs and YouTube URLs when logged in
+  const submitCandidates: string[] = [];
+  if (targetInfo.isYouTube && targetInfo.videoId) {
+    submitCandidates.push(`https://www.youtube.com/watch?v=${targetInfo.videoId}`);
+  } else if (targetInfo.cleanUrl) {
+    submitCandidates.push(targetInfo.cleanUrl);
   }
 
-  if (!isYouTube) {
-    const submitUrl = `https://www.reddit.com/submit.json?url=${encodeURIComponent(cleanUrl)}&raw_json=1`;
+  for (const submitTarget of submitCandidates) {
+    const submitUrl = `https://www.reddit.com/submit.json?url=${encodeURIComponent(submitTarget)}&raw_json=1`;
     const submitData = await safeFetchJson(submitUrl);
     if (submitData && !submitData.error && submitData.kind === 'Listing') {
       results.push(submitData);
@@ -330,11 +473,23 @@ const fetchRedditSearchJson = async (
   }
 
   if (results.length === 0) {
+    const searchUrl = `https://www.reddit.com/search.json?q=url%3A'${encodeURIComponent(queryTerm)}'&include_over_18=on&sort=top&type=link&raw_json=1`;
+    const searchData = await safeFetchJson(searchUrl);
+    if (searchData && !searchData.error && searchData.kind === 'Listing') {
+      results.push(searchData);
+    } else if (searchData?.error) {
+      errors.push(searchData.error);
+    }
+  }
+
+  if (results.length === 0) {
     return { ok: false, posts: [], error: errors[0] || 'Reddit JSON search unavailable.' };
   }
 
   const posts: NormalizedPost[] = results
-    .flatMap((listing) => (listing.data && Array.isArray(listing.data.children) ? listing.data.children : []))
+    .flatMap((listing) =>
+      listing.data && Array.isArray(listing.data.children) ? listing.data.children : []
+    )
     .map((child: any) => child?.data)
     .filter(Boolean);
 
@@ -382,21 +537,26 @@ const parseRedditSearchHtml = (html: string, fallbackUrl: string): NormalizedPos
     let subreddit = ctx?.subreddit?.name ? String(ctx.subreddit.name) : '';
     if (!subreddit) {
       const subMatch = permalink.match(/^\/r\/([^/]+)\//) || permalink.match(/^\/user\/([^/]+)\//);
-      subreddit = subMatch ? (permalink.startsWith('/user/') ? `u_${subMatch[1]}` : subMatch[1]) : 'reddit';
+      subreddit = subMatch
+        ? permalink.startsWith('/user/')
+          ? `u_${subMatch[1]}`
+          : subMatch[1]
+        : 'reddit';
     }
 
     const author = ctx?.profile?.name ? String(ctx.profile.name) : '[deleted]';
-
     const tsMatch = unit.match(/<faceplate-timeago[^>]*\bts="([^"]+)"/);
     const parsedTime = tsMatch ? Date.parse(decodeHtmlEntities(tsMatch[1])) : NaN;
-    const createdUtc = Number.isFinite(parsedTime) ? Math.floor(parsedTime / 1000) : Math.floor(Date.now() / 1000);
+    const createdUtc = Number.isFinite(parsedTime)
+      ? Math.floor(parsedTime / 1000)
+      : Math.floor(Date.now() / 1000);
 
     let score = 0;
     let numComments = 0;
     const counterIdx = unit.indexOf('data-testid="search-counter-row"');
     const counterSlice = counterIdx !== -1 ? unit.slice(counterIdx, counterIdx + 500) : unit;
-    const numMatches = [...counterSlice.matchAll(/<faceplate-number[^>]*\bnumber="(-?\d+)"/g)].map((m) =>
-      Number(m[1])
+    const numMatches = [...counterSlice.matchAll(/<faceplate-number[^>]*\bnumber="(-?\d+)"/g)].map(
+      (m) => Number(m[1])
     );
     if (numMatches.length >= 2) {
       score = numMatches[0];
@@ -431,29 +591,35 @@ const fetchRedditSearchHtml = async (
 ): Promise<SourceResult<NormalizedPost>> => {
   const searchUrl = `https://www.reddit.com/search/?q=url%3A'${encodeURIComponent(queryTerm)}'&type=link&sort=top&include_over_18=1`;
   try {
-    const res = await fetch(searchUrl, {
+    const res = await fetchWithTimeout(searchUrl, {
       credentials: 'include',
       headers: {
         Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
       },
     });
     const html = await res.text();
-    if (
-      !res.ok ||
-      html.includes('js_challenge') ||
-      html.includes('blocked by network security') ||
-      !html.includes('is-search-results-page')
-    ) {
+
+    if (res.ok && html.includes('is-search-results-page')) {
+      return { ok: true, posts: parseRedditSearchHtml(html, fallbackUrl) };
+    }
+    if (isBlockedPage(html)) {
+      return { ok: false, posts: [], error: 'Reddit search blocked by network security.' };
+    }
+    if (isJsChallengePage(html)) {
       return {
         ok: false,
         posts: [],
-        error: `Reddit search blocked or challenged (Status ${res.status || 0}).`,
+        error: 'Reddit search returned a browser JS challenge (sign in to reddit.com in this browser).',
       };
     }
-    const posts = parseRedditSearchHtml(html, fallbackUrl);
-    return { ok: true, posts };
-  } catch (err) {
-    return { ok: false, posts: [], error: `Reddit HTML search error: ${String(err)}` };
+    return {
+      ok: false,
+      posts: [],
+      error: `Reddit HTML search unavailable (HTTP ${res.status || 0}).`,
+    };
+  } catch (err: any) {
+    const reason = err?.name === 'AbortError' ? 'request timed out' : String(err);
+    return { ok: false, posts: [], error: `Reddit HTML search error: ${reason}` };
   }
 };
 
@@ -484,7 +650,7 @@ const fetchArcticShiftPosts = async (
 
   for (const candidate of candidateUrls) {
     const endpoint = `${ARCTIC_SHIFT_BASE}/posts/search?url=${encodeURIComponent(candidate)}&limit=25&sort=desc`;
-    const res = await fetchArcticShiftJson(endpoint, 2);
+    const res = await fetchArcticShiftJson(endpoint, 1);
     if (res.ok && res.data) {
       hadSuccess = true;
       for (const post of res.data) {
@@ -497,14 +663,10 @@ const fetchArcticShiftPosts = async (
           saved: false,
         });
       }
-      if (collected.length > 0 && targetInfo.isYouTube) {
-        break;
-      }
+      if (collected.length > 0 && targetInfo.isYouTube) break;
     } else {
       lastError = res.error;
-      if (res.status === 422 || res.status === 429) {
-        break;
-      }
+      if (res.status === 422 || res.status === 429 || (res.status && res.status >= 500)) break;
     }
   }
 
@@ -512,19 +674,6 @@ const fetchArcticShiftPosts = async (
     return { ok: false, posts: [], error: lastError || 'Archive lookup failed.' };
   }
   return { ok: true, posts: collected };
-};
-
-const urlMatchesTarget = (postUrl: string, targetInfo: TargetUrlInfo): boolean => {
-  if (targetInfo.isYouTube) {
-    if (!postUrl) return true;
-    const parsed = parseTargetUrl(postUrl);
-    return !parsed.valid || !parsed.isYouTube || parsed.videoId === targetInfo.videoId;
-  }
-  if (!postUrl || !targetInfo.cleanUrl) return false;
-  const normPost = normalizeUrl(postUrl);
-  if (normPost === targetInfo.cleanUrl) return true;
-  if (!targetInfo.hasQuery && normPost.split('?')[0] === targetInfo.cleanUrl) return true;
-  return false;
 };
 
 const findPosts = async (
@@ -539,23 +688,21 @@ const findPosts = async (
 
   const hidePosts = await getStorage('hidePosts');
   const minComments = hidePosts ? 1 : 0;
-  const queryTerm = targetInfo.isYouTube && targetInfo.videoId ? targetInfo.videoId : targetInfo.cleanUrl;
+  const queryTerm =
+    targetInfo.isYouTube && targetInfo.videoId ? targetInfo.videoId : targetInfo.cleanUrl;
   const cacheKey = `${minComments}:${queryTerm}`;
 
-  const cached = postCache.get(cacheKey);
-  if (cached && Date.now() - cached.ts < POST_CACHE_TTL_MS) {
-    return { posts: cached.posts, error: null };
-  }
+  const cached = cacheGet(cacheKey);
+  if (cached) return { posts: cached, error: null };
+
   const inflightKey = `${cacheKey}:${allowArchive ? 1 : 0}`;
   const existing = inFlightPosts.get(inflightKey);
-  if (existing) {
-    return existing;
-  }
+  if (existing) return existing;
 
   const runPromise = (async (): Promise<FindPostsResult> => {
     const mergedById = new Map<string, NormalizedPost>();
+    const errors: string[] = [];
     let anySourceSucceeded = false;
-    let lastError: string | null = null;
 
     const addPosts = (list: NormalizedPost[] | undefined, filterByUrl: boolean) => {
       if (!list) return;
@@ -563,44 +710,38 @@ const findPosts = async (
         if (!p || !p.id) continue;
         if (filterByUrl && !urlMatchesTarget(p.url, targetInfo)) continue;
         if ((p.num_comments || 0) < minComments) continue;
-        if (!mergedById.has(p.id)) {
-          mergedById.set(p.id, p);
-        }
+        if (!mergedById.has(p.id)) mergedById.set(p.id, p);
       }
     };
 
-    // 1. Reddit HTML search (works with browser cookies even when .json returns 403)
-    const htmlRes = await fetchRedditSearchHtml(queryTerm, rawUrl);
-    if (htmlRes.ok) {
+    // 1. Structured Reddit JSON (/submit.json, then /search.json)
+    const jsonRes = await fetchRedditSearchJson(targetInfo, queryTerm);
+    if (jsonRes.ok) {
       anySourceSucceeded = true;
-      addPosts(htmlRes.posts, false);
-    } else if (htmlRes.error) {
-      lastError = htmlRes.error;
+      addPosts(jsonRes.posts, !targetInfo.isYouTube);
+    } else if (jsonRes.error) {
+      errors.push(jsonRes.error);
     }
 
-    // 2. Official Reddit .json (only if HTML search didn't succeed)
+    // 2. Reddit HTML search (fallback if JSON API is unavailable)
     if (mergedById.size === 0 && !anySourceSucceeded) {
-      const jsonRes = await fetchRedditSearchJson(
-        queryTerm,
-        Boolean(targetInfo.isYouTube),
-        targetInfo.cleanUrl!
-      );
-      if (jsonRes.ok) {
+      const htmlRes = await fetchRedditSearchHtml(queryTerm, rawUrl);
+      if (htmlRes.ok) {
         anySourceSucceeded = true;
-        addPosts(jsonRes.posts, !targetInfo.isYouTube);
-      } else if (jsonRes.error) {
-        lastError = jsonRes.error;
+        addPosts(htmlRes.posts, false);
+      } else if (htmlRes.error) {
+        errors.push(htmlRes.error);
       }
     }
 
-    // 3. Arctic Shift fallback (only for explicit UI requests, not background tab icon checks)
+    // 3. Arctic Shift fallback (only for explicit UI requests, not background badge checks)
     if (mergedById.size === 0 && allowArchive) {
       const archiveRes = await fetchArcticShiftPosts(targetInfo, rawUrl);
       if (archiveRes.ok) {
         anySourceSucceeded = true;
         addPosts(archiveRes.posts, true);
       } else if (archiveRes.error) {
-        lastError = archiveRes.error;
+        errors.push(archiveRes.error);
       }
     }
 
@@ -608,13 +749,11 @@ const findPosts = async (
       (a, b) => (b.num_comments || 0) - (a.num_comments || 0)
     );
 
-    if (posts.length === 0 && !anySourceSucceeded && lastError) {
-      return { posts: [], error: lastError };
+    if (posts.length === 0 && !anySourceSucceeded && errors.length > 0) {
+      return { posts: [], error: formatErrors(errors) };
     }
 
-    if (anySourceSucceeded) {
-      postCache.set(cacheKey, { posts, ts: Date.now() });
-    }
+    if (anySourceSucceeded) cacheSet(cacheKey, posts);
     return { posts, error: null };
   })();
 
@@ -625,6 +764,10 @@ const findPosts = async (
     inFlightPosts.delete(inflightKey);
   }
 };
+
+// ---------------------------------------------------------------------------
+// Comments fetching & normalization
+// ---------------------------------------------------------------------------
 
 const normalizeCommentNode = (node: any, depth = 0): any => {
   if (!node || !node.data) return null;
@@ -670,7 +813,7 @@ const normalizeCommentNode = (node: any, depth = 0): any => {
 };
 
 const sortCommentTree = (nodes: any[], sortType: string): any[] => {
-  const cmp = (a: any, b: any) => {
+  const sorted = [...nodes].sort((a, b) => {
     if (a.kind === 'more' && b.kind !== 'more') return 1;
     if (b.kind === 'more' && a.kind !== 'more') return -1;
     if (a.kind === 'more' && b.kind === 'more') return 0;
@@ -684,9 +827,8 @@ const sortCommentTree = (nodes: any[], sortType: string): any[] => {
       return cDiff !== 0 ? cDiff : (da.score || 0) - (db.score || 0);
     }
     return (db.score || 0) - (da.score || 0);
-  };
+  });
 
-  const sorted = [...nodes].sort(cmp);
   for (const node of sorted) {
     if (node.kind !== 'more' && node.data?.replies?.data?.children) {
       node.data.replies.data.children = sortCommentTree(node.data.replies.data.children, sortType);
@@ -721,16 +863,17 @@ const parseShredditCommentsHtml = (html: string): any[] => {
     const depth = Number(getAttr('depth') || 0);
     const score = Number(getAttr('score') || 0);
     const createdStr = getAttr('created');
-    const createdUtc = createdStr ? Math.floor(Date.parse(createdStr) / 1000) : Math.floor(Date.now() / 1000);
+    const createdUtc = createdStr
+      ? Math.floor(Date.parse(createdStr) / 1000)
+      : Math.floor(Date.now() / 1000);
 
     let bodyHtml = '';
     const bodyOpenMatch = rest.match(/<div\b[^>]*\bid="t1_[^"]*-post-rtjson-content"[^>]*>/);
     if (bodyOpenMatch && bodyOpenMatch.index !== undefined) {
-      const pos = bodyOpenMatch.index + bodyOpenMatch[0].length;
-      const start = pos;
+      const start = bodyOpenMatch.index + bodyOpenMatch[0].length;
       let divDepth = 1;
       const tagRe = /<\/?div\b[^>]*>/gi;
-      tagRe.lastIndex = pos;
+      tagRe.lastIndex = start;
       let tag: RegExpExecArray | null;
       while ((tag = tagRe.exec(rest)) !== null) {
         if (tag[0].startsWith('</')) {
@@ -791,6 +934,9 @@ const getModhash = async (): Promise<string | null> => {
 };
 
 const fetchComments = async (commentsUrl: string): Promise<any> => {
+  const errors: string[] = [];
+  let anySourceSucceeded = false;
+
   let urlPart = commentsUrl;
   if (!urlPart.includes('.json')) {
     const [pathOnly, queryOnly] = urlPart.split('?');
@@ -802,28 +948,24 @@ const fetchComments = async (commentsUrl: string): Promise<any> => {
   }
 
   // 1. Try Reddit .json first when logged in
-  let lastError: string | undefined;
   const uh = await getModhash();
   if (uh) {
     const data = await safeFetchJson(`https://www.reddit.com${urlPart}`);
-    if (data && !data.error && Array.isArray(data) && data[1]?.data && Array.isArray(data[1].data.children)) {
+    if (data && !data.error && Array.isArray(data) && Array.isArray(data[1]?.data?.children)) {
       return data[1].data.children;
     }
-    if (data?.error) {
-      lastError = data.error;
-    }
+    if (data?.error) errors.push(data.error);
   }
 
   const [rawPath, rawQuery = ''] = commentsUrl.split('?');
   const sortParam = new URLSearchParams(rawQuery).get('sort') || 'best';
   const commentMatch = rawPath.match(/\/comments\/([a-z0-9]+)(?:\/[^/]*\/([a-z0-9]+))?/i);
   const linkId = commentMatch ? commentMatch[1] : null;
-  const specificCommentId = commentMatch && commentMatch[2] ? commentMatch[2] : null;
+  const specificCommentId = commentMatch?.[2] || null;
   const subMatch = rawPath.match(/\/(?:r|user)\/([^/]+)\/comments\//i);
   const subreddit = subMatch ? subMatch[1] : null;
 
   // 2. Try Arctic Shift
-  let anySourceSucceeded = false;
   if (linkId) {
     if (specificCommentId) {
       const idRes = await fetchArcticShiftJson(
@@ -836,8 +978,8 @@ const fetchComments = async (commentsUrl: string): Promise<any> => {
           const first = normalizeCommentNode({ kind: 't1', data: idRes.data[0] }, 0);
           if (first) return [first];
         }
-      } else {
-        lastError = idRes.error;
+      } else if (idRes.error) {
+        errors.push(idRes.error);
       }
     } else {
       const treeRes = await fetchArcticShiftJson(
@@ -847,34 +989,47 @@ const fetchComments = async (commentsUrl: string): Promise<any> => {
       if (treeRes.ok && treeRes.data) {
         anySourceSucceeded = true;
         if (treeRes.data.length > 0) {
-          const normalized = treeRes.data.map((node) => normalizeCommentNode(node, 0)).filter(Boolean);
+          const normalized = treeRes.data
+            .map((node) => normalizeCommentNode(node, 0))
+            .filter(Boolean);
           return sortCommentTree(normalized, sortParam);
         }
-      } else {
-        lastError = treeRes.error;
+      } else if (treeRes.error) {
+        errors.push(treeRes.error);
       }
     }
   }
 
-  // 3. Fallback to Reddit shreddit HTML comments (useful for brand-new posts not yet in Arctic Shift)
+  // 3. Fallback to Reddit shreddit HTML comments
   if (linkId && subreddit && !specificCommentId) {
     try {
       const svcUrl = `https://www.reddit.com/svc/shreddit/comments/r/${encodeURIComponent(subreddit)}/t3_${encodeURIComponent(linkId)}?sort=${encodeURIComponent(sortParam)}`;
-      const res = await fetch(svcUrl, { credentials: 'include' });
+      const res = await fetchWithTimeout(svcUrl, { credentials: 'include' });
       const html = await res.text();
-      if (res.ok && !html.includes('js_challenge') && !html.includes('blocked by network security')) {
+      if (res.ok && !isBlockedPage(html) && !isJsChallengePage(html)) {
         anySourceSucceeded = true;
         const parsed = parseShredditCommentsHtml(html);
         if (parsed.length > 0) return parsed;
+      } else if (isJsChallengePage(html)) {
+        errors.push('Reddit comments returned a browser JS challenge.');
+      } else {
+        errors.push(`Reddit comment HTML unavailable (HTTP ${res.status || 0}).`);
       }
-    } catch (err) {
-      lastError = `Reddit comment HTML error: ${String(err)}`;
+    } catch (err: any) {
+      const reason = err?.name === 'AbortError' ? 'request timed out' : String(err);
+      errors.push(`Reddit comment HTML error: ${reason}`);
     }
   }
 
-  if (anySourceSucceeded || !lastError) return [];
-  return { error: lastError };
+  if (!anySourceSucceeded && errors.length > 0) {
+    return { error: formatErrors(errors) };
+  }
+  return [];
 };
+
+// ---------------------------------------------------------------------------
+// Authenticated actions, icon badge & message listeners
+// ---------------------------------------------------------------------------
 
 const buildUrl = (base: string, params: Record<string, any>) => {
   const url = new URL(base);
@@ -883,8 +1038,7 @@ const buildUrl = (base: string, params: Record<string, any>) => {
 };
 
 const setExtensionIcon = (hasPosts: boolean) => {
-  const iconPath = hasPosts ? '../icon48.png' : '../iconGrey48.png';
-  const iconDef = { path: { 48: iconPath } };
+  const iconDef = { path: { 48: hasPosts ? '../icon48.png' : '../iconGrey48.png' } };
   try {
     chrome.action.setIcon(iconDef);
   } catch {
@@ -894,9 +1048,7 @@ const setExtensionIcon = (hasPosts: boolean) => {
 
 const updateIcon = async (tabUrl: string) => {
   if (!tabUrl || !/^https?:\/\//i.test(tabUrl)) return;
-  const noPopupCheck = await getStorage('noPopupCheck');
-  if (noPopupCheck) return;
-
+  if (await getStorage('noPopupCheck')) return;
   const { posts } = await findPosts(tabUrl, { allowArchive: false });
   setExtensionIcon(posts.length > 0);
 };
@@ -947,8 +1099,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         rank: 2,
         uh: modhash,
       });
-      await fetch(url.toString(), { method: 'POST', credentials: 'include' });
+      await fetchWithTimeout(url.toString(), { method: 'POST', credentials: 'include' });
     })().catch(() => {});
+    return false;
   }
 
   if (message.replyId) {
@@ -978,12 +1131,23 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     })().catch((err) => sendResponse({ error: String(err) }));
     return true;
   }
+
+  if (typeof message.updateSidePanel === 'boolean') {
+    (chrome as any).sidePanel
+      ?.setPanelBehavior({ openPanelOnActionClick: message.updateSidePanel })
+      .catch(console.error);
+    return false;
+  }
+
+  return false;
 });
 
 // Side panel default behaviour
 chrome.storage.local.get(['sidePanelDefault'], (result) => {
-  if (result.sidePanelDefault) {
-    (chrome as any).sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(console.error);
+  if (result?.sidePanelDefault) {
+    (chrome as any).sidePanel
+      ?.setPanelBehavior({ openPanelOnActionClick: true })
+      .catch(console.error);
   }
 });
 
